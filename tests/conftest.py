@@ -16,8 +16,11 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import pytest
+import uvicorn
 from imapclient import IMAPClient
 
+from imap_mcp.config import Settings, load_accounts
+from imap_mcp.server import configure_logging, create_app
 from tests import mails
 
 IMAP_HOST = os.environ.get("TEST_IMAP_HOST", "127.0.0.1")
@@ -52,7 +55,7 @@ def _greenmail_up() -> bool:
 def pytest_collection_modifyitems(config, items):
     if _greenmail_up():
         return
-    skip = pytest.mark.skip(reason="GreenMail not reachable (docker compose --profile test up -d greenmail)")
+    skip = pytest.mark.skip(reason="GreenMail not reachable (part of the dev container, see README)")
     for item in items:
         if "imap" in item.keywords:
             item.add_marker(skip)
@@ -178,11 +181,6 @@ def _free_port() -> int:
 
 
 def start_server(tmp: Path, yaml_text: str, api_keys: str) -> Iterator[RunningServer]:
-    import uvicorn
-
-    from imap_mcp.config import Settings, load_accounts
-    from imap_mcp.server import configure_logging, create_app
-
     path = tmp / "accounts.yaml"
     path.write_text(yaml_text, encoding="utf-8")
     port = _free_port()

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
-from collections.abc import Iterable
-from datetime import UTC, date, datetime
+from collections.abc import Generator, Iterable
+from datetime import date, datetime
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from typing import Any
@@ -30,7 +31,10 @@ class UserError(Exception):
 
 
 class Mailbox:
+    """All mailbox operations; callers resolve the account first, which checks the key scope."""
+
     def __init__(self, settings: Settings, accounts: dict[str, Account], pools: PoolRegistry) -> None:
+        """Keep references to the shared state."""
         self.settings = settings
         self.accounts = accounts
         self.pools = pools
@@ -38,57 +42,50 @@ class Mailbox:
     # ---- account and folder access -------------------------------------------------
 
     def visible_accounts(self, allowed: frozenset[str] | None) -> list[Account]:
+        """Accounts within a key scope (None = all)."""
         return [a for a in self.accounts.values() if allowed is None or a.id in allowed]
 
-    def account(self, account_id: str, allowed: frozenset[str] | None) -> Account:
+    def account(
+        self, account_id: str, allowed: frozenset[str] | None, *, move: bool = False, write: bool = False
+    ) -> Account:
+        """Look up an account and check that its mode permits moving or writing, if requested."""
         account = self.accounts.get(account_id)
         if account is None or (allowed is not None and account_id not in allowed):
             valid = ", ".join(a.id for a in self.visible_accounts(allowed)) or "none"
             raise UserError(f"Unknown account '{account_id}'. Valid accounts: {valid}")
-        return account
-
-    def writable_account(self, account_id: str, allowed: frozenset[str] | None) -> Account:
-        account = self.account(account_id, allowed)
-        if not account.writable:
-            raise UserError(f"Account '{account_id}' is read-only")
-        return account
-
-    def movable_account(self, account_id: str, allowed: frozenset[str] | None) -> Account:
-        account = self.account(account_id, allowed)
-        if not account.can_move:
-            raise UserError(f"Account '{account_id}' is read-only")
+        if (move and not account.can_move) or (write and not account.writable):
+            raise UserError(f"Account '{account_id}' is {'move-only' if account.can_move else 'read-only'}")
         return account
 
     @staticmethod
     def check_folder(account: Account, folder: str) -> None:
+        """Reject folders hidden by the account's folder patterns."""
         if not folder or not account.folder_allowed(folder):
             raise UserError(f"Folder '{folder}' is not accessible for account '{account.id}'")
 
     @staticmethod
     def _open(conn: IMAPClient, folder: str, readonly: bool = True) -> int:
         """EXAMINE (readonly) or SELECT the folder and return its UIDVALIDITY."""
-        try:
+        with _rejected_as(f"Folder '{folder}' does not exist or cannot be opened"):
             info = conn.select_folder(folder, readonly=readonly)
-        except IMAPClient.Error:
-            raise UserError(f"Folder '{folder}' does not exist or cannot be opened") from None
         return int(info.get(b"UIDVALIDITY", 0))
 
     # ---- phase 1: read --------------------------------------------------------------
 
     def list_folders(self, account: Account) -> dict[str, Any]:
-        folders = []
+        """List the accessible folders with their message counts."""
+        folders: list[dict[str, Any]] = []
         with self.pools[account.id].connection() as conn:
             for flags, _delimiter, name in conn.list_folders():
                 if any(f.lower() == b"\\noselect" for f in flags) or not account.folder_allowed(name):
                     continue
-                status = conn.folder_status(name, [b"MESSAGES", b"UNSEEN"])
-                folders.append(
-                    {
-                        "name": name,
-                        "messages": int(status.get(b"MESSAGES", 0)),
-                        "unseen": int(status.get(b"UNSEEN", 0)),
-                    }
-                )
+                try:
+                    status = conn.folder_status(name, [b"MESSAGES", b"UNSEEN"])
+                except IMAPClient.AbortError:
+                    raise
+                except IMAPClient.Error:
+                    status = {}  # e.g. a shared folder without permission; still list the others
+                folders.append({"name": name, "messages": status.get(b"MESSAGES"), "unseen": status.get(b"UNSEEN")})
         folders.sort(key=lambda f: (f["name"].upper() != "INBOX", f["name"].lower()))
         return {"account": account.id, "folders": folders}
 
@@ -105,13 +102,18 @@ class Mailbox:
         before: date | None = None,
         unseen: bool | None = None,
         flagged: bool | None = None,
+        before_uid: int | None = None,
         limit: int = 20,
     ) -> dict[str, Any]:
+        """Search a folder; returns the matches with the highest UIDs (below `before_uid`) first."""
         self.check_folder(account, folder)
         limit = max(1, min(limit, MAX_SEARCH_LIMIT))
         criteria: list[Any] = []
         for key, value in (("FROM", from_), ("TO", to), ("SUBJECT", subject), ("TEXT", text)):
             if value:
+                # IMAP commands end at a line break: never let one through from a tool argument.
+                if not _CONTROL_CHARS.isdisjoint(value):
+                    raise UserError(f"'{key.lower()}' must not contain line breaks")
                 criteria += [key, value]
         if since:
             criteria += ["SINCE", since]
@@ -128,7 +130,8 @@ class Mailbox:
         with self.pools[account.id].connection() as conn:
             uidvalidity = self._open(conn, folder)
             uids = sorted(conn.search(criteria, charset=charset))
-            selected = uids[-limit:]
+            older = [uid for uid in uids if before_uid is None or uid < before_uid]
+            selected = older[-limit:]
             data = conn.fetch(selected, ["ENVELOPE", "FLAGS", "INTERNALDATE", "BODYSTRUCTURE"]) if selected else {}
 
         messages = [_summary(uid, item) for uid, item in data.items()]
@@ -139,11 +142,13 @@ class Mailbox:
             "uidvalidity": uidvalidity,
             "total_matches": len(uids),
             "returned": len(messages),
+            "next_before_uid": selected[0] if len(older) > len(selected) else None,
             "content_note": UNTRUSTED_NOTE,
             "messages": messages,
         }
 
     def get_message(self, account: Account, folder: str, uid: int, max_chars: int | None = None) -> dict[str, Any]:
+        """Read one message without marking it as seen."""
         self.check_folder(account, folder)
         max_chars = _limit_chars(max_chars, self.settings.max_body_chars)
         with self.pools[account.id].connection() as conn:
@@ -171,13 +176,16 @@ class Mailbox:
         }
 
     def get_thread(self, account: Account, folder: str, uid: int, max_chars: int | None = None) -> dict[str, Any]:
+        """Collect the messages of a conversation within one folder."""
         self.check_folder(account, folder)
         max_chars = _limit_chars(max_chars, self.settings.max_body_chars)
         with self.pools[account.id].connection() as conn:
             uidvalidity = self._open(conn, folder)
-            raw, _ = self._fetch_raw(conn, uid, uidvalidity)
-            origin = parsing.parse_bytes(raw)
-            own_id = (origin.get("Message-ID") or "").strip()
+            fetched = conn.fetch([uid], ["BODY.PEEK[HEADER.FIELDS (MESSAGE-ID REFERENCES IN-REPLY-TO)]"])
+            if uid not in fetched:
+                raise UserError(f"Message uid {uid} not found (current uidvalidity {uidvalidity})")
+            origin = _fetched_headers(fetched[uid])
+            own_id = parsing.message_id(origin)
             ids = parsing.thread_ids(origin)[-MAX_THREAD_REFERENCES:]
             if own_id:
                 ids.append(own_id)
@@ -189,11 +197,19 @@ class Mailbox:
                 for header in ("Message-ID", "References", "In-Reply-To"):
                     criteria += ["HEADER", header, message_id]
                 thread_uids.update(conn.search(criteria))
-            selected = sorted(thread_uids)[-MAX_THREAD_MESSAGES:]
-            data = conn.fetch(selected, ["BODY.PEEK[]", "FLAGS"])
+            # The requested message first, then the newest ones, within the count and size limits.
+            newest = [uid, *sorted(thread_uids - {uid}, reverse=True)][:MAX_THREAD_MESSAGES]
+            sizes = conn.fetch(newest, ["RFC822.SIZE"])
+            selected, budget = [], MAX_MESSAGE_BYTES
+            for candidate in newest:
+                size = int(sizes.get(candidate, {}).get(b"RFC822.SIZE", 0))
+                if size <= budget:
+                    selected.append(candidate)
+                    budget -= size
+            data = conn.fetch(selected, ["BODY.PEEK[]", "FLAGS"]) if selected else {}
 
         per_message = max(500, max_chars // max(1, len(data)))
-        messages = []
+        messages: list[dict[str, Any]] = []
         for msg_uid, item in data.items():
             msg = parsing.parse_bytes(item[b"BODY[]"])
             meta = parsing.headers(msg)
@@ -222,12 +238,16 @@ class Mailbox:
             "uid": uid,
             "uidvalidity": uidvalidity,
             "count": len(messages),
+            "omitted": len(thread_uids) - len(messages),
             "note": "Only messages in this folder are included.",
             "content_note": UNTRUSTED_NOTE,
             "messages": messages,
         }
 
-    def get_attachment(self, account: Account, folder: str, uid: int, part: str) -> dict[str, Any]:
+    def get_attachment(
+        self, account: Account, folder: str, uid: int, part: str, max_chars: int | None = None
+    ) -> dict[str, Any]:
+        """Extract the text of an attachment, or return only its metadata."""
         self.check_folder(account, folder)
         with self.pools[account.id].connection() as conn:
             uidvalidity = self._open(conn, folder)
@@ -256,7 +276,7 @@ class Mailbox:
         if size > limit:
             result["extraction"] = f"attachment exceeds the limit of {self.settings.max_attachment_mb} MB"
             return result
-        text, note = parsing.extract_attachment_text(found, self.settings.max_body_chars)
+        text, note = parsing.extract_attachment_text(found, _limit_chars(max_chars, self.settings.max_body_chars))
         result["extraction"] = note
         result["content"] = text
         return result
@@ -278,6 +298,7 @@ class Mailbox:
     def set_flags(
         self, account: Account, folder: str, uids: list[int], seen: bool | None, flagged: bool | None
     ) -> dict[str, Any]:
+        """Set or clear the seen and flagged state; None leaves it unchanged."""
         self.check_folder(account, folder)
         uids = _check_uids(uids)
         if seen is None and flagged is None:
@@ -302,6 +323,7 @@ class Mailbox:
         }
 
     def move_messages(self, account: Account, folder: str, uids: list[int], target_folder: str) -> dict[str, Any]:
+        """Move messages and look up their UIDs in the target folder."""
         self.check_folder(account, folder)
         self.check_folder(account, target_folder)
         uids = _check_uids(uids)
@@ -315,8 +337,9 @@ class Mailbox:
             missing = sorted(set(uids) - set(data))
             if missing:
                 raise UserError(f"Messages not found: {missing} (current uidvalidity {uidvalidity})")
-            message_ids = {u: _header_value(item) for u, item in data.items()}
-            conn.move(uids, target_folder)
+            message_ids = {u: parsing.message_id(_fetched_headers(item)) for u, item in data.items()}
+            with _rejected_as(f"Could not move to folder '{target_folder}'; check that it exists"):
+                conn.move(uids, target_folder)
 
             target_validity = self._open(conn, target_folder)
             moved = []
@@ -340,6 +363,9 @@ class Mailbox:
         cc: list[str] | None = None,
         in_reply_to: str | None = None,
     ) -> dict[str, Any]:
+        """Store a plain-text draft in the Drafts folder."""
+        if any(not _CONTROL_CHARS.isdisjoint(value) for value in (*to, *(cc or ()), subject, in_reply_to or "")):
+            raise UserError("Recipients, subject and in_reply_to must not contain line breaks")
         msg = EmailMessage()
         if "@" in account.username:
             msg["From"] = account.username
@@ -360,10 +386,8 @@ class Mailbox:
         with self.pools[account.id].connection() as conn:
             drafts = conn.find_special_folder(DRAFTS) or "Drafts"
             self.check_folder(account, drafts)
-            try:
+            with _rejected_as(f"Could not store the draft in folder '{drafts}'"):
                 response = conn.append(drafts, msg.as_bytes(), flags=[b"\\Draft", b"\\Seen"])
-            except IMAPClient.Error:
-                raise UserError(f"Could not store the draft in folder '{drafts}'") from None
         match = re.search(rb"APPENDUID (\d+) (\d+)", response or b"")
         return {
             "account": account.id,
@@ -376,6 +400,19 @@ class Mailbox:
 
 
 # ---- helpers ------------------------------------------------------------------------
+
+_CONTROL_CHARS = frozenset("\r\n\0")
+
+
+@contextlib.contextmanager
+def _rejected_as(message: str) -> Generator[None]:
+    """Turn a refusal by the IMAP server into a UserError; a lost connection is not a refusal."""
+    try:
+        yield
+    except IMAPClient.AbortError:
+        raise
+    except IMAPClient.Error:
+        raise UserError(message) from None
 
 
 def _limit_chars(requested: int | None, default: int) -> int:
@@ -399,13 +436,10 @@ def _flags(flags: Iterable[bytes | str]) -> list[str]:
     return [f.decode("utf-8", "replace") if isinstance(f, bytes) else str(f) for f in flags]
 
 
-def _header_value(item: dict) -> str | None:
-    for key, value in item.items():
-        if isinstance(key, bytes) and key.startswith(b"BODY[HEADER.FIELDS"):
-            parsed = parsing.parse_bytes(value)
-            message_id = (parsed.get("Message-ID") or "").strip()
-            return message_id or None
-    return None
+def _fetched_headers(item: dict) -> EmailMessage:
+    """Parse the result of a BODY[HEADER.FIELDS (...)] fetch; servers format the key differently."""
+    raw = next((v for k, v in item.items() if isinstance(k, bytes) and k.startswith(b"BODY[HEADER.FIELDS")), None)
+    return parsing.parse_bytes(raw or b"")
 
 
 def _summary(uid: int, item: dict) -> dict[str, Any]:
@@ -415,20 +449,12 @@ def _summary(uid: int, item: dict) -> dict[str, Any]:
         sent = item.get(b"INTERNALDATE")
     return {
         "uid": uid,
-        "date": _iso(sent),
+        "date": parsing.iso_date(sent),
         "from": _envelope_addresses(envelope.from_ if envelope else None),
         "subject": parsing.decode_mime_words(envelope.subject if envelope else None),
         "flags": _flags(item.get(b"FLAGS", ())),
         "has_attachments": _has_attachment(item.get(b"BODYSTRUCTURE")),
     }
-
-
-def _iso(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=UTC)
-    return value.isoformat()
 
 
 def _envelope_addresses(addresses: Any) -> list[str]:
@@ -448,14 +474,16 @@ def _has_attachment(structure: Any) -> bool:
         return False
     if getattr(structure, "is_multipart", False):
         return any(_has_attachment(child) for child in structure[0])
-    if not isinstance(structure, (tuple, list)) or len(structure) < 3:
-        return False
-    maintype = (structure[0] or b"").lower() if isinstance(structure[0], bytes) else b""
+    match structure:
+        case [bytes(maintype), _, params, *rest]:
+            maintype = maintype.lower()
+        case _:
+            return False
     if maintype == b"message":
         return True
-    params = structure[2] if isinstance(structure[2], (tuple, list)) else ()
+    params = params if isinstance(params, (tuple, list)) else ()
     has_name = any(isinstance(p, bytes) and p.lower() == b"name" for p in params[::2])
-    for element in structure[3:]:
+    for element in rest:
         is_disposition = isinstance(element, (tuple, list)) and element and isinstance(element[0], bytes)
         if is_disposition and element[0].lower() == b"attachment":
             return True

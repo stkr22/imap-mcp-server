@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from imap_mcp.config import ConfigError, Settings, load_accounts
+from imap_mcp.config import Account, ConfigError, Settings, load_accounts
 
 VALID = """
 accounts:
@@ -120,7 +120,7 @@ def test_no_allow_list_permits_everything_but_denied(tmp_path):
 def test_settings_from_env():
     settings = Settings.from_env({"MCP_PORT": "9000", "MAX_BODY_CHARS": "500", "LOG_LEVEL": "debug"})
     assert settings.port == 9000 and settings.max_body_chars == 500 and settings.log_level == "DEBUG"
-    assert settings.host == "0.0.0.0" and settings.accounts_file == "/config/accounts.yaml"
+    assert settings.host == "0.0.0.0" and settings.accounts_file == "/config/accounts.yaml"  # noqa: S104
     with pytest.raises(ConfigError):
         Settings.from_env({"MAX_ATTACHMENT_MB": "0"})
 
@@ -159,3 +159,24 @@ def test_username_and_username_env_are_exclusive(tmp_path):
     for text in (both, neither):
         with pytest.raises(ConfigError, match="exactly one"):
             load_accounts(write(tmp_path, text), {"U": "u", "P": "x"})
+
+
+def account_with(allow=(), deny=()) -> Account:
+    return Account(
+        id="a", label="a", host="h", port=993, username="u", password="p", folders_allow=allow, folders_deny=deny
+    )
+
+
+def test_wildcards_cover_inbox():
+    assert account_with(allow=("*",)).folder_allowed("INBOX")
+    assert not account_with(deny=("*",)).folder_allowed("inbox")
+
+
+def test_brackets_in_folder_names_are_literal():
+    assert not account_with(deny=("[Gmail]/Trash",)).folder_allowed("[Gmail]/Trash")
+    assert account_with(allow=("[Gmail]/*",)).folder_allowed("[Gmail]/Sent Mail")
+
+
+def test_deny_ignores_case():
+    # Some servers open folders case-insensitively, so "secret" must not get around "Secret".
+    assert not account_with(deny=("Secret",)).folder_allowed("sECRET")

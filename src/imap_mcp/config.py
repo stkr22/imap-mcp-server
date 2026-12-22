@@ -58,30 +58,36 @@ class Account:
 
     @property
     def writable(self) -> bool:
+        """Whether set_flags and create_draft are allowed."""
         return self.mode == "readwrite"
 
     def folder_allowed(self, folder: str) -> bool:
         """Deny always wins over allow; an empty allow list permits every folder."""
-        if any(_folder_match(folder, pattern) for pattern in self.folders_deny):
+        # Some servers open folders case-insensitively, so a deny pattern must not depend on case.
+        if any(_folder_match(folder.lower(), pattern.lower()) for pattern in self.folders_deny):
             return False
         if not self.folders_allow:
             return True
         return any(_folder_match(folder, pattern) for pattern in self.folders_allow)
 
     def public(self) -> dict[str, str]:
+        """Return the fields the LLM may see."""
         return {"id": self.id, "label": self.label, "mode": self.mode}
 
 
 def _folder_match(folder: str, pattern: str) -> bool:
     # INBOX is case-insensitive per RFC 3501, everything else is matched as written.
-    if folder.upper() == "INBOX" or pattern.upper() == "INBOX":
-        return folder.upper() == pattern.upper()
-    return fnmatch.fnmatchcase(folder, pattern)
+    if folder.upper() == "INBOX":
+        folder, pattern = "INBOX", pattern.upper()
+    # Only * and ? are wildcards: brackets are common in folder names such as "[Gmail]/Trash".
+    return fnmatch.fnmatchcase(folder, pattern.replace("[", "[[]"))
 
 
 @dataclass(frozen=True)
 class Settings:
-    host: str = "0.0.0.0"
+    """Server settings, read from environment variables."""
+
+    host: str = "0.0.0.0"  # noqa: S104 - bind address inside the container
     port: int = 8000
     api_keys: str = ""
     accounts_file: str = "/config/accounts.yaml"
@@ -93,6 +99,7 @@ class Settings:
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
+        """Read the settings from `env` (default: the process environment)."""
         env = dict(os.environ if env is None else env)
         try:
             return cls(
@@ -174,7 +181,7 @@ def _parse_account(entry: object, index: int, env: dict[str, str]) -> Account:
         raise ConfigError(f"{where}: security must be 'tls' or 'starttls' (plaintext is not supported)")
 
     port = entry.get("port", 993 if security == "tls" else 143)
-    if not isinstance(port, int) or not 0 < port < 65536:
+    if not isinstance(port, int) or port not in range(1, 65536):
         raise ConfigError(f"{where}: port must be an integer between 1 and 65535")
 
     tls_verify = entry.get("tls_verify", True)
@@ -197,7 +204,7 @@ def _parse_account(entry: object, index: int, env: dict[str, str]) -> Account:
 
 
 def _resolve_username(entry: dict, env: dict[str, str], where: str) -> str:
-    """The login comes from `username`, or from the variable named by `username_env` (keeps it out of git)."""
+    """Take the login from `username`, or from the variable named by `username_env` (keeps it out of git)."""
     literal, name = entry.get("username"), entry.get("username_env")
     if bool(literal) == bool(name):
         raise ConfigError(f"{where}: set exactly one of 'username' or 'username_env'")

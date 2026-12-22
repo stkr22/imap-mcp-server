@@ -4,12 +4,18 @@ from imap_mcp.auth import KeyRing, extract_token
 from imap_mcp.config import ConfigError
 
 
+def scope_of(ring: KeyRing, token: str) -> frozenset[str] | None:
+    key = ring.lookup(token)
+    assert key is not None
+    return key.accounts
+
+
 def test_parse_keys_with_and_without_scope():
     ring = KeyRing.parse("alpha, beta:support+info ,gamma:info", ["support", "info"])
     assert ring.enabled
-    assert ring.lookup("alpha").accounts is None
-    assert ring.lookup("beta").accounts == {"support", "info"}
-    assert ring.lookup("gamma").accounts == {"info"}
+    assert scope_of(ring, "alpha") is None
+    assert scope_of(ring, "beta") == {"support", "info"}
+    assert scope_of(ring, "gamma") == {"info"}
     assert ring.lookup("delta") is None
     assert ring.lookup("") is None
 
