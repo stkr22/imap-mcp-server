@@ -1,6 +1,6 @@
 *
 !pyproject.toml
-!requirements.lock
+!uv.lock
 !README.md
 !LICENSE
 !src/

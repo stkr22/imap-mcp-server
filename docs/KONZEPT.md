@@ -98,7 +98,7 @@ Postfächer enthalten personenbezogene Daten; deshalb ist der Server standardmä
 
 ## Deployment
 
-Der Server läuft als einzelner Container per Docker Compose; Konfiguration kommt aus `.env` und der gemounteten `accounts.yaml`.
+Der Server läuft als einzelner Container per `docker run`; Konfiguration kommt aus `.env` und der gemounteten `accounts.yaml`.
 
 | Variable | Pflicht | Standard | Zweck |
 |---|---|---|---|
@@ -111,36 +111,21 @@ Der Server läuft als einzelner Container per Docker Compose; Konfiguration komm
 | `MAX_ATTACHMENT_MB` | nein | `10` | Größenlimit für Anhänge |
 | `LOG_LEVEL` | nein | `INFO` | Log-Level |
 
-```yaml
-# docker-compose.yml
-services:
-  imap-mcp:
-    build: .
-    image: imap-mcp:latest
-    restart: unless-stopped
-    env_file: .env
-    ports:
-      - "127.0.0.1:8770:8000"
-    volumes:
-      - ./config/accounts.yaml:/config/accounts.yaml:ro
-    read_only: true
-    tmpfs: [/tmp]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health')"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
+```bash
+docker run -d --name imap-mcp --restart unless-stopped \
+  --env-file .env -p 127.0.0.1:8770:8000 \
+  -v "$PWD/config/accounts.yaml:/config/accounts.yaml:ro" \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+  imap-mcp
 ```
 
-Technik: Python 3.12 (`python:3.12-slim`), offizielles MCP-SDK (in Version 2 heißt FastMCP `MCPServer`) mit Streamable HTTP, `imapclient` für IMAP, Standardbibliothek `email` für MIME, `html2text` für HTML-Mails, `pypdf` für PDF-Anhänge. Alle Versionen werden bei der Umsetzung exakt gepinnt.
+Technik: Python 3.14 (`python:3.14-slim`), offizielles MCP-SDK (in Version 2 heißt FastMCP `MCPServer`) mit Streamable HTTP, `imapclient` für IMAP, Standardbibliothek `email` für MIME, `html2text` für HTML-Mails, `pypdf` für PDF-Anhänge. Alle Versionen sind in `uv.lock` exakt gepinnt.
 
 `/health` meldet `ok` sowie je Konto nur, ob der letzte Login erfolgreich war (`ok`/`error`), ohne Details.
 
 ## Akzeptanzkriterien
 
-- [ ] `docker compose up` startet, `/health` liefert 200.
+- [ ] `docker run` startet, `/health` liefert 200.
 - [ ] Ohne gültigen Key liefert `/mcp` 401, sobald `MCP_API_KEYS` gesetzt ist.
 - [ ] `list_accounts` zeigt keine Hosts, Benutzer oder Passwörter.
 - [ ] `get_message` lässt ungelesene Mails ungelesen.

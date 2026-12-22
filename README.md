@@ -14,7 +14,12 @@ The design document (German) is in [docs/KONZEPT.md](docs/KONZEPT.md).
 ```bash
 cp .env.example .env                                # set passwords and API keys
 cp config/accounts.example.yaml config/accounts.yaml
-docker compose up -d --build
+docker build -t imap-mcp .
+docker run -d --name imap-mcp --restart unless-stopped \
+  --env-file .env -p 127.0.0.1:8770:8000 \
+  -v "$PWD/config/accounts.yaml:/config/accounts.yaml:ro" \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+  imap-mcp
 curl http://127.0.0.1:8770/health
 ```
 
@@ -53,8 +58,8 @@ accounts:
 | `security` | no | `tls` | `tls` (implicit TLS) or `starttls`. Plaintext is not supported |
 | `tls_verify` | no | `true` | Only disable for test servers with self-signed certificates |
 | `mode` | no | `readonly` | `move` enables only `move_messages`; `readwrite` also enables `set_flags` and `create_draft` |
-| `folders_allow` | no | all | Glob patterns; the folder delimiter depends on the server (`/` or `.`) |
-| `folders_deny` | no | none | Glob patterns; always wins over `folders_allow`. Denied folders are neither listed nor readable |
+| `folders_allow` | no | all | Patterns with `*` and `?` (brackets are literal); the folder delimiter depends on the server (`/` or `.`) |
+| `folders_deny` | no | none | Same patterns, ignoring case; always wins over `folders_allow`. Denied folders are neither listed nor readable |
 
 The server refuses to start if the file is invalid or a referenced password variable is missing.
 
@@ -81,9 +86,9 @@ Generate keys with `python -c "import secrets; print(secrets.token_urlsafe(32))"
 |---|---|
 | `list_accounts` | Accounts visible to the key: `id`, `label`, `mode` |
 | `list_folders` | Accessible folders with message and unread counts |
-| `search_messages` | Filter by `from`, `to`, `subject`, `text`, `since`, `before` (dates `YYYY-MM-DD`, arrival date), `unseen`, `flagged`; newest first, `limit` up to 50 |
+| `search_messages` | Filter by `from`, `to`, `subject`, `text`, `since`, `before` (dates `YYYY-MM-DD`, arrival date), `unseen`, `flagged`; newest first, `limit` up to 50; pass `next_before_uid` as `before_uid` for the next page |
 | `get_message` | Headers, body as text (HTML converted), attachment list |
-| `get_thread` | Conversation via Message-ID/References/In-Reply-To, within the same folder |
+| `get_thread` | Conversation via Message-ID/References/In-Reply-To, within the same folder; `omitted` counts messages left out (30 messages or 50 MB at most) |
 | `get_attachment` | Text, CSV, JSON, XML, PDF and attached e-mails as extracted text; other types as metadata |
 | `set_flags` | *(readwrite)* Set or clear `seen` / `flagged` |
 | `move_messages` | *(move, readwrite)* Move to another folder (requires the IMAP `MOVE` extension), returns new UIDs |
@@ -91,29 +96,26 @@ Generate keys with `python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 `move_messages` is registered if at least one account has `mode: move` or `readwrite`; `set_flags` and `create_draft` only for `readwrite`. The server refuses to start with an empty `MCP_API_KEYS` unless `MCP_ALLOW_NO_AUTH=true`.
 
-Messages are addressed by UID. Every result includes `uidvalidity` so that stale UIDs can be detected. Folders are opened with `EXAMINE` and messages fetched with `BODY.PEEK`, so reading never changes the `\Seen` flag.
+Messages are addressed by UID. Every result includes `uidvalidity` so that stale UIDs can be detected. Dates are in UTC. Folders are opened with `EXAMINE` and messages fetched with `BODY.PEEK`, so reading never changes the `\Seen` flag.
 
 ## Security notes
 
 - **Prompt injection:** e-mails are untrusted content. Message data is returned in fields named `content`, and tool descriptions tell the model to treat it as data. Clients should ask the user to confirm write actions.
 - **Logging:** only tool name, account id, duration and outcome are logged. Subjects, senders, bodies, passwords and keys are never logged.
-- **Container:** runs as a non-root user with a read-only root filesystem, all capabilities dropped and `no-new-privileges`.
+- **Container:** runs as a non-root user; the `docker run` command above adds a read-only root filesystem, drops all capabilities and sets `no-new-privileges`.
 - **Credentials:** use app passwords or dedicated IMAP users with minimal rights where possible.
 - **Microsoft 365 / Exchange Online** disabled password-based IMAP; OAuth2 (XOAUTH2) is planned for a later phase.
 
 ## Development
 
-```bash
-python3.12 -m venv .venv && .venv/bin/pip install -r requirements.lock -e ".[dev]"
-docker compose --profile test up -d greenmail   # IMAPS on 127.0.0.1:3993, API on 3980
-.venv/bin/pytest
-.venv/bin/ruff check . && .venv/bin/ruff format --check .
-```
-
-`requirements.lock` pins all runtime dependencies including transitive ones; the Docker image installs from it. Regenerate it after changing `pyproject.toml`:
+The project uses [uv](https://docs.astral.sh/uv/) 0.14 and Python 3.14. The easiest setup is the dev container (`.devcontainer/`): it installs the dependencies and git hooks and starts GreenMail next to it, with the `TEST_*` variables preset.
 
 ```bash
-uv pip compile pyproject.toml --python-version 3.12 --no-header -o requirements.lock
+uv sync                          # install exactly what uv.lock pins
+uv run pytest
+uv run ruff check . && uv run ruff format --check . && uv run ty check
+uv tool run prek run --all-files # everything the git hooks check
+uv lock --upgrade                # update the pinned dependencies
 ```
 
 Integration tests run against [GreenMail](https://greenmail-mail-test.github.io/greenmail/). They reset the test server through its API and are skipped if it is not reachable.

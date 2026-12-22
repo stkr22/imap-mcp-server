@@ -1,20 +1,31 @@
 # syntax=docker/dockerfile:1
-FROM python:3.12-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea AS build
+FROM python:3.14.11-slim-trixie@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76 AS build
 
-ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-RUN python -m venv /opt/venv
-COPY requirements.lock /src/
-RUN /opt/venv/bin/pip install -r /src/requirements.lock
-COPY pyproject.toml README.md LICENSE /src/
-COPY src /src/src
-RUN /opt/venv/bin/pip install --no-deps /src
+ENV UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1 \
+    UV_PYTHON_DOWNLOADS=never
 
-FROM python:3.12-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
+# Must satisfy `required-version` in pyproject.toml ([tool.uv]).
+COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /bin/
+
+WORKDIR /app
+
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache \
+    uv sync --locked --no-install-project --no-dev
+
+# README.md and LICENSE are read by the uv_build backend (readme, license-files).
+COPY README.md LICENSE ./
+COPY src/ src/
+RUN --mount=type=cache,target=/root/.cache \
+    uv sync --locked --no-dev --no-editable
+
+FROM python:3.14.11-slim-trixie@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76
 
 RUN groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid app --no-create-home app
-COPY --from=build /opt/venv /opt/venv
+COPY --from=build /app/.venv /app/.venv
 
-ENV PATH=/opt/venv/bin:$PATH \
+ENV PATH=/app/.venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     MCP_HOST=0.0.0.0 \
