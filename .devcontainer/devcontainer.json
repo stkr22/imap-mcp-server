@@ -5,7 +5,7 @@
   "remoteUser": "vscode",
   "workspaceFolder": "/workspaces/imap-mcp-server",
   "features": {
-    "ghcr.io/stkr22/devcontainer-features/uv:1.2.1": {},
+    "ghcr.io/stkr22/devcontainer-features/uv:1.2.1": { "version": "0.14.0" },
     "ghcr.io/stkr22/devcontainer-features/claude-code:4.1.0": {},
     "ghcr.io/devcontainer-community/devcontainer-features/starship.rs:1": {}
   },
