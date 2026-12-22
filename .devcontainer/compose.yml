@@ -1,0 +1,29 @@
+# podman-compose puts all services in one pod by default, which conflicts with
+# `userns_mode: keep-id` on the dev service ("--userns and --pod cannot be set
+# together"). Services still reach each other by name via the compose network.
+x-podman:
+  in_pod: false
+
+services:
+  app:
+    image: ghcr.io/stkr22/devcontainer-python-container:1.5.0@sha256:94c35390676241f49f65561340fc23b59d7db15cdd878ad73a8f459ebae23b2c
+    command: sleep infinity
+    userns_mode: "keep-id"  # Podman: keeps your host UID
+    working_dir: /workspaces/imap-mcp-server
+    environment:
+      TEST_IMAP_HOST: greenmail
+      TEST_IMAP_PORT: "3993"
+      TEST_GREENMAIL_API: http://greenmail:8080
+    volumes:
+      - ..:/workspaces/imap-mcp-server:cached
+
+  # Same image and users as the greenmail service in ../.github/workflows/ci.yml.
+  greenmail:
+    image: docker.io/greenmail/standalone:2.1.2@sha256:572d22796908375678119a13fabfcdc5416c9003404ab975fe824692fe02ba03
+    environment:
+      GREENMAIL_OPTS: >-
+        -Dgreenmail.setup.test.imaps
+        -Dgreenmail.hostname=0.0.0.0
+        -Dgreenmail.auth.disabled=false
+        -Dgreenmail.users=support:support-secret@example.com,info:info-secret@example.org,writer:writer-secret@example.net
+        -Dgreenmail.verbose=false

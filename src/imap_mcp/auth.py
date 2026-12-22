@@ -15,6 +15,8 @@ from .config import ConfigError
 
 @dataclass(frozen=True)
 class ApiKey:
+    """One configured key, stored as a digest."""
+
     digest: bytes
     # None means the key may see every account.
     accounts: frozenset[str] | None
@@ -24,14 +26,17 @@ class KeyRing:
     """Holds the configured keys. Syntax: `key1:support+info,key2` (scope accounts joined by '+')."""
 
     def __init__(self, keys: Iterable[ApiKey] = ()) -> None:
+        """Hold the given keys; without keys, authentication is off."""
         self._keys = tuple(keys)
 
     @property
     def enabled(self) -> bool:
+        """Whether requests need a key."""
         return bool(self._keys)
 
     @classmethod
     def parse(cls, raw: str, known_accounts: Iterable[str]) -> KeyRing:
+        """Parse the value of MCP_API_KEYS."""
         known = set(known_accounts)
         keys: list[ApiKey] = []
         for item in (part.strip() for part in raw.split(",")):
@@ -77,6 +82,7 @@ def _digest(value: str) -> bytes:
 
 
 def extract_token(headers: Mapping[str, str]) -> str | None:
+    """Read the key from `Authorization: Bearer` or `X-API-Key`."""
     lowered = {k.lower(): v for k, v in headers.items()}
     auth = lowered.get("authorization", "")
     scheme, _, value = auth.partition(" ")
@@ -90,11 +96,13 @@ class ApiKeyMiddleware:
     """Rejects requests to protected paths without a valid key; other paths pass through."""
 
     def __init__(self, app: ASGIApp, keyring: KeyRing, protected_prefix: str = "/mcp") -> None:
+        """Guard `protected_prefix` and everything below it."""
         self.app = app
         self.keyring = keyring
         self.protected_prefix = protected_prefix
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Pass the request on, or answer 401."""
         if scope["type"] == "http" and self.keyring.enabled and self._protected(scope.get("path", "")):
             headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope.get("headers", [])}
             if self.keyring.lookup(extract_token(headers)) is None:

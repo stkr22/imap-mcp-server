@@ -12,13 +12,15 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
-      - run: pip install ruff==0.16.10
-      - run: ruff check .
-      - run: ruff format --check .
+          python-version-file: pyproject.toml
+      - run: uv sync --locked
+      - run: uv run ruff check --output-format=github .
+      - run: uv run ruff format --check .
+      - run: uv run ty check
 
   test:
     runs-on: ubuntu-latest
@@ -36,11 +38,12 @@ jobs:
           - 3993:3993
           - 3980:8080
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
-      - run: pip install -r requirements.lock && pip install -e ".[dev]"
+          python-version-file: pyproject.toml
+      - run: uv sync --locked
       - name: Wait for GreenMail
         run: |
           for i in $(seq 1 30); do
@@ -48,12 +51,12 @@ jobs:
             sleep 2
           done
           exit 1
-      - run: pytest -v -rs
+      - run: uv run pytest --cov=imap_mcp --cov-report=term
 
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker build -t imap-mcp:ci .
       - name: Container starts and /health answers
         run: |

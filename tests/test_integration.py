@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 import anyio
 import httpx2
 import pytest
+from imapclient import IMAPClient
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
@@ -136,6 +138,28 @@ def test_denied_folder_is_not_readable(server, seeded):
         assert "not accessible" in error_text(call(server.url, tool, args))
 
 
+def test_list_folders_survives_a_folder_without_status(server, monkeypatch):
+    folder_status = IMAPClient.folder_status
+
+    def status(self, folder, what=None):
+        if folder == "Archive":
+            raise IMAPClient.Error("NO permission denied")
+        return folder_status(self, folder, what)
+
+    monkeypatch.setattr(IMAPClient, "folder_status", status)
+    folders = {f["name"]: f for f in ok(call(server.url, "list_folders", {"account": "support"}))["folders"]}
+    assert folders["Archive"] == {"name": "Archive", "messages": None, "unseen": None}
+    assert folders["INBOX"]["messages"] == 7
+
+
+def test_connection_loss_is_not_reported_as_missing_folder(server, monkeypatch):
+    def select(self, folder, readonly=False):
+        raise IMAPClient.AbortError("socket error: EOF")
+
+    monkeypatch.setattr(IMAPClient, "select_folder", select)
+    assert "was lost" in error_text(call(server.url, "search_messages", {"account": "support"}))
+
+
 # ---- search ---------------------------------------------------------------------------
 
 
@@ -175,6 +199,33 @@ def test_search_limit(server):
     result = ok(call(server.url, "search_messages", {"account": "support", "limit": 2}))
     assert result["returned"] == 2 and result["total_matches"] == 7
     assert "less than or equal" in error_text(call(server.url, "search_messages", {"account": "support", "limit": 51}))
+
+
+def test_search_pages_with_before_uid(server):
+    args: dict[str, Any] = {"account": "support", "limit": 4}
+    first = ok(call(server.url, "search_messages", args))
+    second = ok(call(server.url, "search_messages", {**args, "before_uid": first["next_before_uid"]}))
+    assert first["total_matches"] == second["total_matches"] == 7
+    assert second["returned"] == 3 and second["next_before_uid"] is None
+    uids = [m["uid"] for m in first["messages"] + second["messages"]]
+    assert len(set(uids)) == 7
+
+
+def test_search_rejects_line_breaks(server):
+    # A CR/LF in a search term would reach the IMAP server as a second command.
+    args = {"account": "support", "text": 'x"\r\nA1 DELETE Archive\r\n'}
+    assert "line breaks" in error_text(call(server.url, "search_messages", args))
+
+
+def test_search_dates_do_not_depend_on_server_timezone(server, monkeypatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        result = ok(call(server.url, "search_messages", {"account": "support", "before": "2026-03-03"}))
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert result["messages"][0]["date"] == "2026-03-02T09:00:00+00:00"
 
 
 # ---- reading --------------------------------------------------------------------------
@@ -229,6 +280,21 @@ def test_get_thread(server, seeded):
     assert _is_unseen(seeded.uids["thread1"])
 
 
+def test_get_thread_is_bounded_and_keeps_the_requested_message(server, seeded, monkeypatch):
+    monkeypatch.setattr("imap_mcp.mailbox.MAX_MESSAGE_BYTES", 50)
+    args = {"account": "support", "folder": "INBOX", "uid": seeded.uids["thread1"]}
+    result = ok(call(server.url, "get_thread", args))
+    uids = [m["uid"] for m in result["messages"]]
+    assert seeded.uids["thread1"] in uids and result["count"] == len(uids) < 3
+    assert result["omitted"] == 3 - len(uids)
+
+
+def test_get_attachment_max_chars(server, seeded):
+    base = {"account": "support", "folder": "INBOX", "uid": seeded.uids["attach"], "part": "2"}
+    assert ok(call(server.url, "get_attachment", {**base, "max_chars": 100}))["extraction"] == "complete"
+    assert "greater than or equal" in error_text(call(server.url, "get_attachment", {**base, "max_chars": 1}))
+
+
 def test_get_attachment_text_pdf_and_binary(server, seeded):
     base = {"account": "support", "folder": "INBOX", "uid": seeded.uids["attach"]}
     csv = ok(call(server.url, "get_attachment", {**base, "part": "2"}))
@@ -265,6 +331,16 @@ def test_write_tools_refuse_readonly_account(rw_server, seeded):
     args = {"account": "support", "folder": "INBOX", "uids": [seeded.uids["plain"]], "seen": True}
     assert "read-only" in error_text(call(rw_server.url, "set_flags", args, key=None))
     assert _is_unseen(seeded.uids["plain"])
+
+
+def test_move_to_missing_folder_names_the_folder(rw_server, seeded):
+    args = {"account": "writer", "folder": "INBOX", "uids": [seeded.uids["w2"]], "target_folder": "Nope"}
+    assert "'Nope'" in error_text(call(rw_server.url, "move_messages", args, key=None))
+
+
+def test_draft_with_line_break_in_header_is_rejected(rw_server):
+    args = {"account": "writer", "to": ["a@example.com"], "subject": "a\nBcc: b@example.com", "body": "x"}
+    assert "line breaks" in error_text(call(rw_server.url, "create_draft", args, key=None))
 
 
 def test_set_flags_move_and_draft(rw_server, seeded):
