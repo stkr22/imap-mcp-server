@@ -1,0 +1,121 @@
+name: Python Code Quality
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        # Version unset on purpose: setup-uv reads required-version from
+        # pyproject.toml ([tool.uv]), the single source of truth.
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: "pyproject.toml"
+
+      - name: Install the project
+        run: uv sync --locked --dev
+
+      - name: Run Ruff
+        run: |
+          uv run ruff check --output-format=github .
+          uv run ruff format --check .
+
+  type-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        # Version unset on purpose: setup-uv reads required-version from
+        # pyproject.toml ([tool.uv]), the single source of truth.
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: "pyproject.toml"
+
+      - name: Install the project
+        run: uv sync --locked --dev
+
+      - name: Run ty (Type Checker)
+        run: uv run ty check
+
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      greenmail:
+        image: greenmail/standalone:2.1.2@sha256:572d22796908375678119a13fabfcdc5416c9003404ab975fe824692fe02ba03
+        env:
+          GREENMAIL_OPTS: >-
+            -Dgreenmail.setup.test.imaps
+            -Dgreenmail.hostname=0.0.0.0
+            -Dgreenmail.auth.disabled=false
+            -Dgreenmail.users=support:support-secret@example.com,info:info-secret@example.org,writer:writer-secret@example.net
+            -Dgreenmail.verbose=false
+        ports:
+          - 3993:3993
+          - 3980:8080
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        # Version unset on purpose: setup-uv reads required-version from
+        # pyproject.toml ([tool.uv]), the single source of truth.
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: "pyproject.toml"
+
+      - name: Install the project
+        run: uv sync --locked --dev
+
+      - name: Wait for GreenMail
+        run: |
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:3980/api/user >/dev/null && exit 0
+            sleep 2
+          done
+          exit 1
+
+      - name: Run Pytest
+        run: uv run pytest --cov=imap_mcp --cov-report=xml --cov-report=term
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        # Version unset on purpose: setup-uv reads required-version from
+        # pyproject.toml ([tool.uv]), the single source of truth.
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: "pyproject.toml"
+
+      - name: Export the locked dependencies
+        run: uv export --quiet --locked --all-extras --all-groups --no-emit-workspace --output-file requirements-audit.txt
+
+      - name: Run pip-audit
+        run: uvx pip-audit@2.10.1 --disable-pip --require-hashes --requirement requirements-audit.txt
