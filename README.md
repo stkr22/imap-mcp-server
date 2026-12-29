@@ -108,7 +108,7 @@ Messages are addressed by UID. Every result includes `uidvalidity` so that stale
 
 ## Development
 
-The project uses [uv](https://docs.astral.sh/uv/) 0.14 and Python 3.14. The easiest setup is the dev container (`.devcontainer/`): it installs the dependencies and git hooks and starts GreenMail next to it, with the `TEST_*` variables preset.
+The project uses [uv](https://docs.astral.sh/uv/) 0.14 and Python 3.15. The easiest setup is the dev container (`.devcontainer/`): it installs the dependencies and git hooks and starts GreenMail next to it, with the `TEST_*` variables preset.
 
 ```bash
 uv sync                          # install exactly what uv.lock pins
