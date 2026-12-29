@@ -17,7 +17,7 @@ services:
     volumes:
       - ..:/workspaces/imap-mcp-server:cached
 
-  # Same image and users as the greenmail service in ../.github/workflows/ci.yml.
+  # Same image and users as the greenmail service in ../.github/workflows/python_code_quality.yml.
   greenmail:
     image: docker.io/greenmail/standalone:2.1.2@sha256:572d22796908375678119a13fabfcdc5416c9003404ab975fe824692fe02ba03
     environment:

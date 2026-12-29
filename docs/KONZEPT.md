@@ -119,7 +119,7 @@ docker run -d --name imap-mcp --restart unless-stopped \
   imap-mcp
 ```
 
-Technik: Python 3.14 (`python:3.14-slim`), offizielles MCP-SDK (in Version 2 heißt FastMCP `MCPServer`) mit Streamable HTTP, `imapclient` für IMAP, Standardbibliothek `email` für MIME, `html2text` für HTML-Mails, `pypdf` für PDF-Anhänge. Alle Versionen sind in `uv.lock` exakt gepinnt.
+Technik: Python 3.15 (`python:3.15-slim`), offizielles MCP-SDK (in Version 2 heißt FastMCP `MCPServer`) mit Streamable HTTP, `imapclient` für IMAP, Standardbibliothek `email` für MIME, `html2text` für HTML-Mails, `pypdf` für PDF-Anhänge. Alle Versionen sind in `uv.lock` exakt gepinnt.
 
 `/health` meldet `ok` sowie je Konto nur, ob der letzte Login erfolgreich war (`ok`/`error`), ohne Details.
 
