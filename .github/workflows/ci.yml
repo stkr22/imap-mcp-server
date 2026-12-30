@@ -1,0 +1,228 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  # A release-please PR only bumps the version on top of a main that already passed the full CI, so it gets the
+  # lockfile check and the container build only. Everything must match: same repository, release branch, opened by
+  # the bot, and this run triggered by the bot. If anyone else pushes to the release branch, the full CI runs.
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      full: >-
+        ${{ !(
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          startsWith(github.head_ref, 'release-please--') &&
+          github.event.pull_request.user.login == 'stkr-release-please-bot[bot]' &&
+          github.actor == 'stkr-release-please-bot[bot]'
+        ) }}
+    steps:
+      - name: Scope is computed in the job outputs
+        run: "true"
+
+  lockfile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        # Version unset on purpose: setup-uv reads required-version from
+        # pyproject.toml ([tool.uv]), the single source of truth.
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: "pyproject.toml"
+
+      - name: Check that uv.lock matches pyproject.toml
+        run: uv lock --check
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64,linux/arm64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          push: false
+
+      - name: Load the image for this machine
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          cache-from: type=gha
+          load: true
+          tags: imap-mcp-server:test
+
+      - name: Container starts and /health answers
+        run: |
+          mkdir -p /tmp/cfg
+          printf 'accounts:\n  - {id: demo, host: imap.example.com, username: demo, password_env: MAIL_DEMO_PASSWORD}\n' > /tmp/cfg/accounts.yaml
+          docker run -d --name imap-mcp --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            -e MAIL_DEMO_PASSWORD=x -e MCP_API_KEYS=ci-key -v /tmp/cfg/accounts.yaml:/config/accounts.yaml:ro -p 127.0.0.1:8000:8000 imap-mcp-server:test
+          for i in $(seq 1 20); do
+            curl -sf http://127.0.0.1:8000/health && exit 0
+            sleep 1
+          done
+          docker logs imap-mcp
+          exit 1
+
+  lint:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        # Version unset on purpose: setup-uv reads required-version from
+        # pyproject.toml ([tool.uv]), the single source of truth.
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: "pyproject.toml"
+
+      - name: Install the project
+        run: uv sync --locked --dev
+
+      - name: Run Ruff
+        run: |
+          uv run ruff check --output-format=github .
+          uv run ruff format --check .
+
+  type-check:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        # Version unset on purpose: setup-uv reads required-version from
+        # pyproject.toml ([tool.uv]), the single source of truth.
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: "pyproject.toml"
+
+      - name: Install the project
+        run: uv sync --locked --dev
+
+      - name: Run ty (Type Checker)
+        run: uv run ty check
+
+  tests:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    services:
+      greenmail:
+        image: greenmail/standalone:2.1.2@sha256:572d22796908375678119a13fabfcdc5416c9003404ab975fe824692fe02ba03
+        env:
+          GREENMAIL_OPTS: >-
+            -Dgreenmail.setup.test.imaps
+            -Dgreenmail.hostname=0.0.0.0
+            -Dgreenmail.auth.disabled=false
+            -Dgreenmail.users=support:support-secret@example.com,info:info-secret@example.org,writer:writer-secret@example.net
+            -Dgreenmail.verbose=false
+        ports:
+          - 3993:3993
+          - 3980:8080
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        # Version unset on purpose: setup-uv reads required-version from
+        # pyproject.toml ([tool.uv]), the single source of truth.
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: "pyproject.toml"
+
+      - name: Install the project
+        run: uv sync --locked --dev
+
+      - name: Wait for GreenMail
+        run: |
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:3980/api/user >/dev/null && exit 0
+            sleep 2
+          done
+          exit 1
+
+      - name: Run Pytest
+        run: uv run pytest --cov=imap_mcp --cov-report=xml --cov-report=term
+
+  audit:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        # Version unset on purpose: setup-uv reads required-version from
+        # pyproject.toml ([tool.uv]), the single source of truth.
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: "pyproject.toml"
+
+      - name: Export the locked dependencies
+        run: uv export --quiet --locked --all-extras --all-groups --no-emit-workspace --output-file requirements-audit.txt
+
+      - name: Run pip-audit
+        run: uvx pip-audit@2.10.1 --disable-pip --require-hashes --requirement requirements-audit.txt
+
+  # The only check that branch protection requires. It always reports, and a skipped job passes only if scope
+  # skipped it on purpose. Add every new job to needs.
+  ci-ok:
+    if: always()
+    needs: [scope, lockfile, build, lint, type-check, tests, audit]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the job results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e '
+            (.scope.outputs.full == "false") as $release
+            | to_entries
+            | all(
+                .value.result == "success"
+                or ($release and .value.result == "skipped"
+                    and (.key | IN("lint", "type-check", "tests", "audit")))
+              )
+          ' <<< "$NEEDS"
